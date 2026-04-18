@@ -1,0 +1,200 @@
+name: mlops-ci
+
+on:
+  # Run on pull requests to main when pipeline, asset, or config files change.
+  pull_request:
+    branches: [main]
+    paths:
+      - "pipelines/**"
+      - "assets/**"
+      - "config/**"
+
+  # Run on pushes to main so a reviewed change can package and deploy to staging.
+  push:
+    branches: [main]
+    paths:
+      - "pipelines/**"
+      - "assets/**"
+      - "config/**"
+
+  # Run every night at 2:00 AM to catch schema or data issues early.
+  schedule:
+    - cron: "0 2 * * *"
+      timezone: "Asia/Manila"
+
+  # Allow maintainers to run the workflow manually from the GitHub UI.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Guardrail: cancel older runs on the same branch so a stale run cannot finish after a newer commit.
+concurrency:
+  group: mlops-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static_checks:
+    name: Static checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install lint tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff
+
+      - name: Run linter
+        run: |
+          ruff check pipelines assets
+
+      - name: Compile Python files
+        run: |
+          python -m compileall pipelines assets
+
+  test_and_validate:
+    name: Test and validate
+    runs-on: ubuntu-latest
+    needs: static_checks
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          pip install pytest pandas pyyaml
+
+      - name: Run unit tests
+        run: |
+          # Guardrail: fail the build if no tests exist, instead of showing a false green pipeline.
+          test -d tests || { echo "tests/ directory is missing"; exit 1; }
+          pytest -q
+
+      - name: Validate schema and sample data
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import pandas as pd
+
+          expected = {
+              "order_id",
+              "order_date",
+              "region",
+              "customer_id",
+              "product_id",
+              "quantity",
+              "unit_price",
+          }
+
+          sample = Path("data/sales_2026_04_14.csv")
+          if not sample.exists():
+              raise SystemExit(f"Missing sample input for validation: {sample}")
+
+          df = pd.read_csv(sample)
+          actual = set(df.columns)
+
+          missing = sorted(expected - actual)
+          extra = sorted(actual - expected)
+
+          if missing or extra:
+              raise SystemExit(f"Schema mismatch. Missing={missing}; Extra={extra}")
+
+          if df.empty:
+              raise SystemExit("Input data is empty.")
+
+          if (df["quantity"] <= 0).any():
+              raise SystemExit("Found non-positive quantity values.")
+
+          if (df["unit_price"] <= 0).any():
+              raise SystemExit("Found non-positive unit_price values.")
+
+          print("Schema and data validation passed.")
+          PY
+
+      - name: Run lightweight smoke test
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          required = [Path("pipelines"), Path("assets"), Path("config")]
+          missing = [str(p) for p in required if not p.exists()]
+
+          if missing:
+              raise SystemExit(f"Smoke test failed. Missing required paths: {missing}")
+
+          print("Smoke test passed.")
+          PY
+
+  package_artifact:
+    name: Package trusted artifact
+    runs-on: ubuntu-latest
+    needs: test_and_validate
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Create trusted artifact
+        run: |
+          mkdir -p dist
+          tar -czf dist/trusted-mlops-artifact.tgz pipelines assets config
+
+      - name: Upload trusted artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trusted-mlops-artifact
+          path: dist/trusted-mlops-artifact.tgz
+          if-no-files-found: error
+
+  deploy_staging:
+    name: Deploy to staging
+    runs-on: ubuntu-latest
+    needs: package_artifact
+
+    # Guardrail: only pushes to main may deploy. Pull requests, nightly runs, and manual runs cannot deploy.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    environment: staging
+
+    steps:
+      - name: Download trusted artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: trusted-mlops-artifact
+          path: dist
+
+      - name: Unpack artifact
+        run: |
+          mkdir -p release
+          tar -xzf dist/trusted-mlops-artifact.tgz -C release
+
+      - name: Placeholder deploy step
+        run: |
+          echo "Deploy trusted artifact to staging here"
+          echo "Replace this step with your real deployment command"
+
+      - name: Post-deployment smoke test
+        env:
+          STAGING_HEALTHCHECK_URL: ${{ vars.STAGING_HEALTHCHECK_URL }}
+        run: |
+          if [ -n "${STAGING_HEALTHCHECK_URL}" ]; then
+            curl --fail --silent --show-error "${STAGING_HEALTHCHECK_URL}"
+          else
+            echo "No STAGING_HEALTHCHECK_URL set yet. Replace this with your real staging health check."
+          fi
